@@ -1,0 +1,19 @@
+# Virtual environment
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# macOS system files
+.DS_Store
+
+# Environment variables and secrets
+.env
+
+# Pretrained models
+*.task
+
+# Local data
+data/raw/
+data/processed/
