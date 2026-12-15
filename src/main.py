@@ -104,6 +104,21 @@ def resize_to_fit(img, max_width: int, max_height: int):
 
 # ------------------------------------------------------------------ main loop
 
+def calculate_timestamp(is_file:bool, frame_idx: int, video_fps: float, 
+                        last_ts: int, now_ms: int) -> int:
+    """
+    Timestamp (ms) for this frame. It must be strictly greater than last_ts.
+
+    Files: worked out from the frame index, so results repeat run to run. 
+    Cmaeras: uses now_ms, a clock reading the caller passes in. 
+    """
+    if is_file:
+        ts = int(frame_idx * 1000 / video_fps)
+    else:
+        ts = now_ms
+    return max(ts, last_ts + 1)
+
+
 def run(source, is_file: bool, mirror: bool, display: bool, counter: SquatCounter,
         use_3d: bool = True, goal: int = 10) -> int:
     cap = cv2.VideoCapture(source)
@@ -132,10 +147,8 @@ def run(source, is_file: bool, mirror: bool, display: bool, counter: SquatCounte
 
                 # VIDEO mode needs strictly increasing timestamps in milliseconds:
                 # derived from the frame index for files, wall clock for cameras.
-                if is_file:
-                    ts = int(frame_idx * 1000 / video_fps)
-                else:
-                    ts = time.monotonic_ns() // 1_000_000
+                ts = calculate_timestamp(is_file, frame_idx, video_fps,last_ts, 
+                         now_ms = time.monotonic_ns()// 1_000_000)
                 ts = max(ts, last_ts + 1)
                 last_ts = ts
                 frame_idx += 1

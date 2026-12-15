@@ -42,6 +42,7 @@ def feed(counter, angles):
     return counter.reps
 
 
+
 class TestSquatCounter(unittest.TestCase):
     def setUp(self):
         # smoothing=1 disables the EMA so the state-machine logic is tested directly
