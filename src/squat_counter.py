@@ -4,6 +4,7 @@ import math
 
 UP = "UP"
 DOWN = "DOWN"
+TRACKING_TIMEOUT_MS = 1200
 
 
 class SquatCounter:
@@ -37,15 +38,47 @@ class SquatCounter:
         self.reps = 0
         self.state = UP
         self.angle: float | None = None  # smoothed knee angle
+        self.last_valid_timestamp_ms: int | None = None
+        self.side: str | None = None
 
-    def update(self, raw_angle: float | None) -> bool:
+    def _tracking_expired(self, timestamp_ms: int | None) -> bool:
+        return (
+            timestamp_ms is not None
+            and self.last_valid_timestamp_ms is not None
+            and timestamp_ms - self.last_valid_timestamp_ms >= TRACKING_TIMEOUT_MS
+        )
+
+    def locked_leg(self, timestamp_ms: int) -> str | None:
+        """Return the leg to use while a rep is pending and tracking hasn't timed out."""
+        if self.state == DOWN and not self._tracking_expired(timestamp_ms):
+            return self.side
+        return None
+
+    def update(
+        self, raw_angle: float | None, *, timestamp_ms: int | None = None,
+        side: str | None = None,
+    ) -> bool:
         """Feed one frame's knee angle. Returns True if a rep was just completed.
 
-        Pass None (or NaN) when the leg isn't reliably visible: the counter
-        simply holds its current state rather than guessing.
+        Pass None (or NaN) when the leg isn't reliably visible. With timestamps,
+        a tracking timeout clears the pending rep. Supply the leg side to keep
+        each smoothed angle tied to one knee.
         """
-        if raw_angle is None or math.isnan(raw_angle):
+        if self._tracking_expired(timestamp_ms):
+            self.state = UP
+            self.angle = None
+            self.side = None
+            self.last_valid_timestamp_ms = None
+
+        if raw_angle is None or not math.isfinite(raw_angle):
             return False
+
+        if side is not None and side != self.side:
+            if self.state == DOWN and self.side is not None:
+                return False
+            self.angle = None
+            self.side = side
+        self.last_valid_timestamp_ms = timestamp_ms
 
         if self.angle is None:
             self.angle = raw_angle

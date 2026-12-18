@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from geometry import joint_angle  # noqa: E402
-from squat_counter import DOWN, UP, SquatCounter  # noqa: E402
+from squat_counter import DOWN, TRACKING_TIMEOUT_MS, UP, SquatCounter  # noqa: E402
 
 
 class TestJointAngle(unittest.TestCase):
@@ -68,12 +68,48 @@ class TestSquatCounter(unittest.TestCase):
         self.assertEqual(feed(self.counter, [175, 125, 135, 128, 140, 122, 175] * 5), 0)
 
     def test_missing_frames_hold_state(self):
-        reps = feed(self.counter, [175, 90, None, None, math.nan, 170])
-        self.assertEqual(reps, 1)
+        angles = [175, 90, None, None, math.nan, 170]
+        for timestamp_ms, angle in enumerate(angles):
+            self.counter.update(angle, timestamp_ms=timestamp_ms * 100)
+        self.assertEqual(self.counter.reps, 1)
+
+    def test_long_tracking_gap_cancels_pending_rep(self):
+        self.counter.update(175, timestamp_ms = 0)
+        self.counter.update(90, timestamp_ms = 100)
+        self.counter.update(None, timestamp_ms = 200)
+        self.counter.update(175, timestamp_ms = 1500)
+
+        self.assertEqual(self.counter.reps, 0)
 
     def test_exactly_100_degrees(self):
         feed(self.counter, [175, 140, 100])
         self.assertEqual(self.counter.state, UP)
+
+    def test_other_leg_cannot_complete_pending_rep(self):
+        self.counter.update(90, timestamp_ms=100, side="left")
+
+        self.assertEqual(self.counter.locked_leg(200), "left")
+        self.assertFalse(self.counter.update(175, timestamp_ms=200, side="right"))
+        self.assertEqual(self.counter.state, DOWN)
+        self.assertTrue(self.counter.update(175, timestamp_ms=300, side="left"))
+        self.assertIsNone(self.counter.locked_leg(300))
+
+    def test_timeout_releases_leg_and_preserves_completed_reps(self):
+        self.counter.update(90, timestamp_ms=0, side="left")
+        self.counter.update(175, timestamp_ms=100, side="left")
+        self.counter.update(90, timestamp_ms=200, side="left")
+        expired_at = 200 + TRACKING_TIMEOUT_MS
+
+        self.assertEqual(self.counter.locked_leg(expired_at - 1), "left")
+        self.assertIsNone(self.counter.locked_leg(expired_at))
+        self.assertFalse(self.counter.update(175, timestamp_ms=expired_at, side="right"))
+        self.assertEqual((self.counter.state, self.counter.reps), (UP, 1))
+
+    def test_switching_legs_while_up_restarts_smoothing(self):
+        counter = SquatCounter(smoothing=0.4)
+        counter.update(120, side="left")
+        counter.update(175, side="right")
+        self.assertEqual(counter.angle, 175)
 
 
     def test_smoothing_suppresses_single_frame_spike(self):

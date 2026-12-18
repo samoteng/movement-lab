@@ -270,7 +270,9 @@ def _rep_card(img, counter: SquatCounter, goal: int, flash: bool, s: float) -> f
 
 
 def render(frame, pts, leg, counter: SquatCounter, *, goal: int, fps: float,
-           mirror: bool, flash: bool) -> np.ndarray:
+           mirror: bool, flash: bool,
+           knee_angles: dict[str, float | None] | None = None,
+           biomechanics: dict[str, float | None] | None = None) -> np.ndarray:
     """Draw everything for one frame and return the image to display.
 
     The skeleton is drawn before mirroring (so it lines up with the body);
@@ -300,6 +302,25 @@ def render(frame, pts, leg, counter: SquatCounter, *, goal: int, fps: float,
     status_y = card_bottom + 36 * s if portrait else 24 * s + 19 * s
     status_x = w / 2 if portrait else (24 * s + 380 * s + w) / 2
     pill(frame, msg, status_x, status_y, 17 * s, WHITE, dot=colour)
+
+    if knee_angles is not None:
+        readings = "  ·  ".join(
+            f"{side.title()} {angle:.0f}°" if angle is not None else f"{side.title()} --"
+            for side, angle in knee_angles.items()
+        )
+        pill(frame, f"Raw angles · {readings}", status_x, status_y + 32 * s, 17 * s, WHITE)
+
+    if biomechanics is not None:
+        labels = {"hip_left": "Hip bend L", "hip_right": "R",
+                  "torso_lean_2d": "Torso lean (2D)", "knee_gap": "Knee difference"}
+        values = {
+            key: f"{labels[key]} {angle:.0f}°" if angle is not None else f"{labels[key]} --"
+            for key, angle in biomechanics.items()
+        }
+        pill(frame, f"{values['hip_left']}  ·  {values['hip_right']}",
+             status_x, status_y + 64 * s, 17 * s, WHITE)
+        pill(frame, f"{values['torso_lean_2d']}  ·  {values['knee_gap']}",
+             status_x, status_y + 96 * s, 17 * s, WHITE)
 
     pill(frame, f"{fps:.0f} fps  ·  q quit  ·  r reset", w - 24 * s, h - 40 * s, 13 * s,
          MUTED, align="right")

@@ -9,6 +9,7 @@ Keys (click the video window first): q = quit, r = reset counter.
 """
 
 import argparse
+import math
 import time
 from pathlib import Path
 
@@ -30,6 +31,8 @@ MIN_VISIBILITY = 0.5    # ignore a leg if any of hip/knee/ankle is less visible 
 
 # MediaPipe landmark indices for (hip, knee, ankle)
 LEGS = {"left": (23, 25, 27), "right": (24, 26, 28)}
+LEG_SIDES = {joints: side for side, joints in LEGS.items()}
+SHOULDERS = {"left": 11, "right": 12}
 
 
 # ---------------------------------------------------------------- pose helpers
@@ -55,14 +58,25 @@ def to_pixels(landmarks, width: int, height: int) -> np.ndarray:
     return np.array([(lm.x * width, lm.y * height) for lm in landmarks])
 
 
+def leg_visibility(landmarks, side: str) -> float:
+    """Score a leg by its least-visible joint."""
+    return min(landmarks[i].visibility for i in LEGS[side])
+
+
 def best_leg(landmarks) -> str | None:
-    """Pick the leg whose least-visible joint is most visible (the one facing the camera)."""
-    scores = {
-        side: min(landmarks[i].visibility for i in joints)
-        for side, joints in LEGS.items()
-    }
+    """Pick the leg whose least-visible joint is most visible."""
+    scores = {side: leg_visibility(landmarks, side) for side in LEGS}
     side = max(scores, key=scores.get)
     return side if scores[side] >= MIN_VISIBILITY else None
+
+
+def landmark_angle(result, joints, pts: np.ndarray, use_3d: bool) -> float:
+    if use_3d:
+        if not result.pose_world_landmarks:
+            return math.nan
+        world = result.pose_world_landmarks[0]
+        return joint_angle(*((world[i].x, world[i].y, world[i].z) for i in joints))
+    return joint_angle(*(pts[i] for i in joints))
 
 
 def knee_angle(result, side: str, pts: np.ndarray, use_3d: bool) -> float:
@@ -73,24 +87,67 @@ def knee_angle(result, side: str, pts: np.ndarray, use_3d: bool) -> float:
     3D: angle from MediaPipe's world landmarks (metres, hip-centred), which is
         largely independent of where the camera is.
     """
-    hip, knee, ankle = LEGS[side]
-    if use_3d:
-        world = result.pose_world_landmarks[0]
-        a, b, c = ((world[i].x, world[i].y, world[i].z) for i in (hip, knee, ankle))
-        return joint_angle(a, b, c)
-    return joint_angle(pts[hip], pts[knee], pts[ankle])
+    return landmark_angle(result, LEGS[side], pts, use_3d)
 
 
-def read_pose(result, width: int, height: int, use_3d: bool):
+def visible_knee_angles(result, pts: np.ndarray | None, use_3d: bool) -> dict[str, float | None]:
+    """Report each leg's raw angle, or None if visibility or geometry rules it out."""
+    angles = dict.fromkeys(LEGS)
+    if pts is None:
+        return angles
+
+    landmarks = result.pose_landmarks[0]
+    for side in LEGS:
+        if leg_visibility(landmarks, side) >= MIN_VISIBILITY:
+            angle = knee_angle(result, side, pts, use_3d)
+            if math.isfinite(angle):
+                angles[side] = angle
+    return angles
+
+
+def biomechanics_readings(
+    result, pts: np.ndarray | None, use_3d: bool, knee_angles: dict[str, float | None],
+) -> dict[str, float | None]:
+    """Return raw hip bend, image-plane torso lean, and knee angle difference in degrees."""
+    readings = {"hip_left": None, "hip_right": None, "torso_lean_2d": None, "knee_gap": None}
+    if pts is None:
+        return readings
+
+    landmarks = result.pose_landmarks[0]
+    for side, (hip, knee, _) in LEGS.items():
+        joints = (SHOULDERS[side], hip, knee)
+        if all(landmarks[i].visibility >= MIN_VISIBILITY for i in joints):
+            angle = landmark_angle(result, joints, pts, use_3d)
+            if math.isfinite(angle):
+                readings[f"hip_{side}"] = 180.0 - angle
+
+    shoulders = list(SHOULDERS.values())
+    hips = [hip for hip, _, _ in LEGS.values()]
+    if all(landmarks[i].visibility >= MIN_VISIBILITY for i in shoulders + hips):
+        shoulder_mid = pts[shoulders].mean(axis=0)
+        hip_mid = pts[hips].mean(axis=0)
+        lean = joint_angle(shoulder_mid, hip_mid, hip_mid + (0, -1))
+        if math.isfinite(lean):
+            readings["torso_lean_2d"] = lean
+
+    left, right = knee_angles["left"], knee_angles["right"]
+    if left is not None and right is not None:
+        readings["knee_gap"] = abs(left - right)
+    return readings
+
+
+def read_pose(result, width: int, height: int, use_3d: bool, *, locked_leg: str | None = None):
     """MediaPipe result -> (pixel landmarks or None, tracked leg indices or None, knee angle or None)."""
     if not result.pose_landmarks:
         return None, None, None
     landmarks = result.pose_landmarks[0]
     pts = to_pixels(landmarks, width, height)
-    side = best_leg(landmarks)
-    if side is None:
-        return pts, None, None
-    return pts, LEGS[side], knee_angle(result, side, pts, use_3d)
+    side = locked_leg if locked_leg is not None else best_leg(landmarks)
+    if side is not None and leg_visibility(landmarks, side) >= MIN_VISIBILITY:
+        angle = knee_angle(result, side, pts, use_3d)
+        if math.isfinite(angle):
+            return pts, LEGS[side], angle
+    return pts, None, None
 
 
 def resize_to_fit(img, max_width: int, max_height: int):
@@ -104,13 +161,13 @@ def resize_to_fit(img, max_width: int, max_height: int):
 
 # ------------------------------------------------------------------ main loop
 
-def calculate_timestamp(is_file:bool, frame_idx: int, video_fps: float, 
+def calculate_timestamp(is_file: bool, frame_idx: int, video_fps: float,
                         last_ts: int, now_ms: int) -> int:
     """
     Timestamp (ms) for this frame. It must be strictly greater than last_ts.
 
-    Files: worked out from the frame index, so results repeat run to run. 
-    Cmaeras: uses now_ms, a clock reading the caller passes in. 
+    Files: worked out from the frame index, so results repeat run to run.
+    Cameras: uses now_ms, a clock reading the caller passes in.
     """
     if is_file:
         ts = int(frame_idx * 1000 / video_fps)
@@ -120,7 +177,8 @@ def calculate_timestamp(is_file:bool, frame_idx: int, video_fps: float,
 
 
 def run(source, is_file: bool, mirror: bool, display: bool, counter: SquatCounter,
-        use_3d: bool = True, goal: int = 10) -> int:
+        use_3d: bool = True, goal: int = 10, *, report_knee_angles: bool = False,
+        biomechanics: bool = False) -> int:
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
         raise RuntimeError(
@@ -146,10 +204,9 @@ def run(source, is_file: bool, mirror: bool, display: bool, counter: SquatCounte
                 h, w = frame.shape[:2]
 
                 # VIDEO mode needs strictly increasing timestamps in milliseconds:
-                # derived from the frame index for files, wall clock for cameras.
-                ts = calculate_timestamp(is_file, frame_idx, video_fps,last_ts, 
-                         now_ms = time.monotonic_ns()// 1_000_000)
-                ts = max(ts, last_ts + 1)
+                # derived from the frame index for files, monotonic clock for cameras.
+                now_ms = 0 if is_file else time.monotonic_ns() // 1_000_000
+                ts = calculate_timestamp(is_file, frame_idx, video_fps, last_ts, now_ms)
                 last_ts = ts
                 frame_idx += 1
 
@@ -157,10 +214,25 @@ def run(source, is_file: bool, mirror: bool, display: bool, counter: SquatCounte
                 result = landmarker.detect_for_video(
                     mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts
                 )
-                pts, leg, raw_angle = read_pose(result, w, h, use_3d)
+                pts, leg, raw_angle = read_pose(
+                    result, w, h, use_3d, locked_leg=counter.locked_leg(ts)
+                )
+                side = LEG_SIDES.get(leg)
+
+                angles = None
+                metrics = None
+                if report_knee_angles or biomechanics:
+                    angles = visible_knee_angles(result, pts, use_3d)
+                    if biomechanics:
+                        metrics = biomechanics_readings(result, pts, use_3d, angles)
+                    readings = " ".join(
+                        f"{side}={angle:.1f}" if angle is not None else f"{side}=None"
+                        for side, angle in (angles | (metrics or {})).items()
+                    )
+                    print(f"frame={frame_idx - 1} timestamp_ms={ts} selected={side} {readings}")
 
                 now = time.perf_counter()
-                if counter.update(raw_angle):
+                if counter.update(raw_angle, timestamp_ms=ts, side=side):
                     flash_until = now + 0.5
                     print(f"Rep {counter.reps}")
 
@@ -173,7 +245,8 @@ def run(source, is_file: bool, mirror: bool, display: bool, counter: SquatCounte
                     continue
 
                 shown = ui.render(frame, pts, leg, counter, goal=goal, fps=fps,
-                                  mirror=mirror, flash=now < flash_until)
+                                  mirror=mirror, flash=now < flash_until, knee_angles=angles,
+                                  biomechanics=metrics)
                 cv2.imshow(WINDOW_NAME, shown)
 
                 key = cv2.waitKey(1) & 0xFF
@@ -205,6 +278,10 @@ def parse_args() -> argparse.Namespace:
                         help="3d world landmarks (view-independent) or 2d image angle")
     parser.add_argument("--no-mirror", action="store_true", help="don't mirror the camera view")
     parser.add_argument("--no-display", action="store_true", help="no window; just print the count")
+    parser.add_argument("--report-knee-angles", action="store_true",
+                        help="report raw left and right knee angles in the terminal and overlay")
+    parser.add_argument("--biomechanics", action="store_true",
+                        help="report knee angles, hip bend, image-plane torso lean, and knee angle difference")
     return parser.parse_args()
 
 
@@ -221,6 +298,8 @@ def main() -> None:
         counter=counter,
         use_3d=args.angle == "3d",
         goal=args.goal,
+        report_knee_angles=args.report_knee_angles,
+        biomechanics=args.biomechanics,
     )
     print(f"Total squats: {reps}")
 
